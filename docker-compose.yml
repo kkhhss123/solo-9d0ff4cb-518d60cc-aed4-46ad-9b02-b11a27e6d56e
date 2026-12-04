@@ -1,43 +1,79 @@
-# Firmware upload gateway + sample upstream (device update station).
+# Firmware upload gateway + two sample update stations (mirror fan-out).
 #
 #   docker compose up --build
 #
-# Then upload through the gateway at http://localhost:8000/upload:
-#   python client/upload_client.py ./firmware.bin
+# Upload once, deliver to both stations:
+#   python client/upload_client.py ./firmware.bin \
+#       --gateway http://localhost:8000/upload/mirror
+#
+# Single-upstream proxying is still available at
+#   http://localhost:8000/upload            (proxied to site-a)
 #
 # GATEWAY_MODE controls what happens after a mid-stream 413:
 #   drain (default) - read & discard the rest of the rejected body and reuse
 #                     the keep-alive connection;
 #   close           - send the receipt and close so the client reconnects.
 services:
-  upstream:
+  upstream-a:
     build: ./upstream
     command:
-      # Reject once more than 64 KiB have been received.
+      # Site A accepts images up to 1 MiB.
+      - "--max-bytes"
+      - "1048576"
+      - "--store-dir"
+      - "/data"
+      - "--site-name"
+      - "site-a"
+    volumes:
+      - upstream-a-data:/data
+    ports:
+      - "8081:8080"
+
+  upstream-b:
+    build: ./upstream
+    command:
+      # Site B rejects once more than 64 KiB have been received, so a
+      # 128 KiB image demonstrates "one site rejects, the other still
+      # receives the complete package".
       - "--max-bytes"
       - "65536"
       - "--store-dir"
       - "/data"
+      - "--site-name"
+      - "site-b"
     volumes:
-      - upstream-data:/data
+      - upstream-b-data:/data
     ports:
-      - "8080:8080"
+      - "8082:8080"
 
   gateway:
     build: ./gateway
     depends_on:
-      - upstream
+      - upstream-a
+      - upstream-b
     # --mode drain: read & discard the rest of a rejected body and reuse the
     # keep-alive connection; change to "close" to answer and disconnect.
+    # --mirror-slow-mode buffer: a slow station first fills its bounded
+    # per-site buffer while fast stations run ahead; switch to "backpressure"
+    # to pace the uploader by the slowest station immediately.
     command:
       - "--upstream-host"
-      - "upstream"
+      - "upstream-a"
       - "--upstream-port"
       - "8080"
       - "--mode"
       - "drain"
+      - "--mirror-upstream"
+      - "site-a=upstream-a:8080"
+      - "--mirror-upstream"
+      - "site-b=upstream-b:8080"
+      - "--mirror-slow-mode"
+      - "buffer"
+      - "--mirror-buffer-chunks"
+      - "4"
     ports:
       - "8000:8000"
 
 volumes:
-  upstream-data:
+  upstream-a-data:
+  upstream-b-data:

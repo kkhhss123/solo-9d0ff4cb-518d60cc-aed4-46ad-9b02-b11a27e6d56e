@@ -61,13 +61,27 @@ class UpstreamStats:
 
 
 class FirmwareUpstream:
-    def __init__(self, host: str, port: int, max_bytes: int, store_dir: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        max_bytes: int,
+        store_dir: str,
+        site_name: str | None = None,
+        chunk_delay: float = 0.0,
+    ) -> None:
         self.host = host
         self.port = port
         self.max_bytes = max_bytes
         self.store_dir = store_dir
+        self.site_name = site_name
+        # Artificial per-chunk receive delay, to play a slow update station.
+        self.chunk_delay = chunk_delay
         self.stats = UpstreamStats()
         self._server: asyncio.AbstractServer | None = None
+
+    def _site_field(self) -> dict:
+        return {"site": self.site_name} if self.site_name else {}
 
     # ------------------------------------------------------------------ core
     async def handle_client(
@@ -123,13 +137,20 @@ class FirmwareUpstream:
             await self._send_json(
                 writer,
                 HTTPStatus.OK,
-                {"status": "ok", "max_firmware_bytes": self.max_bytes},
+                {
+                    "status": "ok",
+                    "max_firmware_bytes": self.max_bytes,
+                    **self._site_field(),
+                },
                 keep_alive,
             )
             return not keep_alive
         if method == "GET" and path == "/stats":
             await self._send_json(
-                writer, HTTPStatus.OK, self.stats.snapshot(), keep_alive
+                writer,
+                HTTPStatus.OK,
+                {**self.stats.snapshot(), **self._site_field()},
+                keep_alive,
             )
             return not keep_alive
         if method == "POST" and path == "/stats/reset":
@@ -187,6 +208,9 @@ class FirmwareUpstream:
                     return True
                 sink.write(chunk)
                 received += len(chunk)
+                if self.chunk_delay:
+                    # Simulate a slow update station.
+                    await asyncio.sleep(self.chunk_delay)
                 if received > self.max_bytes:
                     rejected = True
                     break
@@ -206,6 +230,7 @@ class FirmwareUpstream:
                     f"{self.max_bytes} bytes",
                     "limit_bytes": self.max_bytes,
                     "received_bytes": received,
+                    **self._site_field(),
                 }
             ).encode()
             logger.info(
@@ -231,6 +256,7 @@ class FirmwareUpstream:
                 "firmware": name,
                 "received_bytes": received,
                 "stored_as": f"{safe_name}.partial",
+                **self._site_field(),
             }
         ).encode()
         logger.info("upstream: ACCEPT %s (%d bytes)", name, received)
@@ -308,6 +334,18 @@ async def amain() -> None:
     )
     parser.add_argument("--store-dir", default="/data")
     parser.add_argument(
+        "--site-name",
+        default=None,
+        help="site identifier included in JSON responses and /stats",
+    )
+    parser.add_argument(
+        "--chunk-delay-ms",
+        type=float,
+        default=0.0,
+        help="sleep this many milliseconds per received chunk "
+        "(simulate a slow update station)",
+    )
+    parser.add_argument(
         "--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING")
     )
     args = parser.parse_args()
@@ -319,7 +357,14 @@ async def amain() -> None:
     import os
 
     os.makedirs(args.store_dir, exist_ok=True)
-    server = FirmwareUpstream(args.host, args.port, args.max_bytes, args.store_dir)
+    server = FirmwareUpstream(
+        args.host,
+        args.port,
+        args.max_bytes,
+        args.store_dir,
+        site_name=args.site_name,
+        chunk_delay=args.chunk_delay_ms / 1000.0,
+    )
     await server.start()
     await server.serve_forever()
 
